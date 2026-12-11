@@ -43,6 +43,8 @@ each top-level command is a **resource**; subcommands are **verbs** on it (e.g. 
 zeltapp auth login                   # prompts for email, password, MFA; saves password to Keychain
 zeltapp auth login --remember=false  # don't persist the password
 zeltapp auth whoami
+zeltapp auth status                  # local expiry check, no network call; exits 3 if expired
+zeltapp auth status || zeltapp auth login   # log in only when needed
 zeltapp auth logout [--forget]       # --forget also wipes the Keychain entry
 ```
 
@@ -273,7 +275,8 @@ zeltapp completion powershell > zeltapp.ps1
 ## notes
 
 - email MFA: zelt emails a 6-digit code; paste it at the prompt.
-- access token expires after 15 min; refresh token lasts 30 days. The CLI auto-refreshes when the access token expires.
-- password is stored in macOS Keychain by default (service=`zeltapp-cli`). If the refresh token also expires (~30 days idle), the CLI re-logs in using the stored password and prompts only for the new MFA code. Pass `--remember=false` to `auth login` to opt out.
+- access token expires after 15 min; refresh token lasts 30 days. The CLI renews the access token with the refresh token (`POST /apiv2/auth/refresh`, no MFA) when a request gets a 401.
+- commands never log in on their own. Once the refresh token has expired or Zelt rejects it, they fail fast with exit code 3 and `login expired; run zeltapp auth login`, without emailing an MFA code. `zeltapp auth status` tells you the same thing locally, so a script can run `zeltapp auth status || zeltapp auth login ...` and spend exactly one code when the login is stale.
+- password is stored in macOS Keychain by default (service=`zeltapp-cli`) for scripts that feed it back to `auth login --password-stdin`. Pass `--remember=false` to `auth login` to opt out.
 - `create absence` runs `verify-overlap` + `request-value-and-balance2` first and shows a confirmation prompt unless `--yes` is passed.
 - some endpoints are cached on disk at `~/.config/zeltapp-cli/cache/` with per-endpoint TTLs (`users/cache` 5 min, `companies/*` and `job-positions` 1 hour, etc.). Pass `--no-cache` to bypass for one call, or run `zeltapp config cache clear` to wipe everything. User-specific endpoints (`/users/<id>/*`, `auth/me`, absences, expenses, payroll) are never cached.

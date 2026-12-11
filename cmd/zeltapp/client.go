@@ -269,8 +269,9 @@ func (e *apiError) Error() string {
 }
 
 // ExitCode maps to the documented CLI exit-code class.
-//   0=success, 1=generic, 2=usage, 3=auth, 4=not-found, 5=rate-limited,
-//   6=server, 7=network.
+//
+//	0=success, 1=generic, 2=usage, 3=auth, 4=not-found, 5=rate-limited,
+//	6=server, 7=network.
 func (e *apiError) ExitCode() int {
 	switch {
 	case e.Status == 401 || e.Status == 403:
@@ -299,8 +300,6 @@ func extractAPIMessage(body string) string {
 	}
 	return v.Error
 }
-
-var errUnauthorized = errors.New("unauthorized; run `zeltapp auth login`")
 
 func (c *client) do(method, path string, body any, out any) error {
 	// Cache lookup for cacheable GETs. Scope key by identity so cross-user
@@ -377,7 +376,11 @@ func (c *client) dispatch(method, path string, bodyBytes []byte, out any, retry 
 		// duplicate.
 		if resp.StatusCode == 401 && retry && c.session != nil {
 			if err := c.reauth(); err != nil {
-				return errUnauthorized
+				var ae *authError
+				if errors.As(err, &ae) {
+					return err
+				}
+				return fmt.Errorf("%w (%v)", errUnauthorized, err)
 			}
 			return c.dispatch(method, path, bodyBytes, out, false, idempotencyKey)
 		}
@@ -492,62 +495,60 @@ func isWriteMethod(m string) bool {
 	return false
 }
 
-// mfaPromptHook is the function used by reauth() to obtain an MFA code.
-// Production sets this to promptMFA; tests override it.
-var mfaPromptHook mfaPrompter = promptMFA
+// refreshPath is the endpoint the Zelt web app calls on a 401 to swap the
+// refresh_token cookie for a new access token. It needs no password or MFA.
+const refreshPath = "/apiv2/auth/refresh"
 
-// reauth tries refresh_token first, then falls back to stored creds + interactive MFA.
+// reauth renews the access token with the refresh token. It never falls back
+// to a password login: that emails an MFA code, and a non-interactive caller
+// (a script, an agent) can't answer it, so every command would burn one code
+// and step towards Zelt's lockout. A dead session is the user's call to
+// renew, with `zeltapp auth login`.
 func (c *client) reauth() error {
-	if c.session != nil && c.session.RefreshToken != "" {
-		if err := c.tryRefresh(); err == nil {
-			return nil
-		}
+	if c.session == nil || c.session.RefreshToken == "" {
+		return errUnauthorized
 	}
-	if c.session == nil || c.session.Email == "" {
-		return errors.New("no session to refresh")
+	if tokenExpired(c.session.RefreshToken, c.now(), 0) {
+		return errLoginExpired
 	}
-	pw, err := c.store.GetPassword(c.session.Email)
-	if err != nil || pw == "" {
-		return errors.New("refresh failed and no stored password; run `zeltapp login`")
-	}
-	return c.passwordLogin(c.session.Email, pw, mfaPromptHook)
+	return c.tryRefresh()
 }
 
 func (c *client) tryRefresh() error {
-	candidates := []string{"/apiv2/auth/refresh", "/apiv2/auth/refresh-token", "/apiv2/auth/token/refresh"}
-	for _, path := range candidates {
-		req, _ := http.NewRequest("POST", c.baseURL+path, nil)
-		req.Header.Set("Accept", "application/json")
-		resp, err := c.http.Do(req)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != 200 && resp.StatusCode != 201 {
-			continue
-		}
-		if token, refresh := c.extractCookies(resp); token != "" {
-			c.session.Token = token
-			if refresh != "" {
-				c.session.RefreshToken = refresh
-			}
-			return c.store.SaveSession(c.session)
-		}
+	resp, body, _, err := c.roundTrip("POST", refreshPath, nil, "")
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		// The server rejected the refresh token (revoked, or logged out
+		// elsewhere). Drop the dead tokens so `zeltapp auth status` reports
+		// the login as expired instead of trusting their exp claims.
+		c.session.Token, c.session.RefreshToken = "", ""
+		_ = c.store.SaveSession(c.session)
+		return errLoginExpired
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("refresh failed: %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+	token, refresh := c.extractCookies(resp)
+	if token == "" {
 		var b struct {
 			AccessToken  string `json:"accessToken"`
 			RefreshToken string `json:"refreshToken"`
 		}
-		if err := json.Unmarshal(body, &b); err == nil && b.AccessToken != "" {
-			c.session.Token = b.AccessToken
-			if b.RefreshToken != "" {
-				c.session.RefreshToken = b.RefreshToken
-			}
-			c.setCookies(c.session.Token, c.session.RefreshToken)
-			return c.store.SaveSession(c.session)
+		if err := json.Unmarshal(body, &b); err == nil {
+			token, refresh = b.AccessToken, b.RefreshToken
 		}
 	}
-	return errors.New("refresh failed")
+	if token == "" {
+		return errors.New("refresh returned no access token")
+	}
+	c.session.Token = token
+	if refresh != "" {
+		c.session.RefreshToken = refresh
+	}
+	c.setCookies(c.session.Token, c.session.RefreshToken)
+	return c.store.SaveSession(c.session)
 }
 
 type mfaPrompter func(method string) (string, error)
@@ -594,17 +595,15 @@ func (c *client) passwordLogin(email, password string, prompt mfaPrompter) error
 	return c.store.SaveSession(c.session)
 }
 
-// promptMFA reads an MFA code from stdin (used in production reauth flow).
-func promptMFA(method string) (string, error) {
-	fmt.Fprintf(os.Stderr, "MFA code (%s): ", method)
-	var line string
-	_, err := fmt.Fscanln(os.Stdin, &line)
-	return strings.TrimSpace(line), err
-}
-
+// requireSession fails fast, with no network call, when there is no session
+// or both tokens have run out, so a dead login never reaches the server.
 func (c *client) requireSession() error {
-	if c.session == nil || c.session.Token == "" {
-		return errors.New("not logged in; run `zeltapp login`")
+	if c.session == nil || (c.session.Token == "" && c.session.RefreshToken == "") {
+		return errNotLoggedIn
+	}
+	now := c.now()
+	if tokenExpired(c.session.Token, now, 0) && tokenExpired(c.session.RefreshToken, now, 0) {
+		return errLoginExpired
 	}
 	return nil
 }

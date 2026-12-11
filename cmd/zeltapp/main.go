@@ -39,12 +39,11 @@ func main() {
 //	0=success, 1=generic, 2=usage, 3=auth, 4=not-found,
 //	5=rate-limited, 6=server, 7=network
 //
-// Only apiError carries enough information to differentiate auth/not-found/
-// rate-limited/server; everything else collapses to 1.
+// apiError and authError carry their own class; everything else collapses to 1.
 func exitCodeFor(err error) int {
-	var ae *apiError
-	if errors.As(err, &ae) {
-		return ae.ExitCode()
+	var coded interface{ ExitCode() int }
+	if errors.As(err, &coded) {
+		return coded.ExitCode()
 	}
 	return 1
 }
