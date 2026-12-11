@@ -20,8 +20,80 @@ func authCmd() *cobra.Command {
 		Use:   "auth",
 		Short: "Authenticate against Zelt",
 	}
-	cmd.AddCommand(loginCmd(), logoutCmd(), whoamiCmd())
+	cmd.AddCommand(loginCmd(), logoutCmd(), whoamiCmd(), statusCmd())
 	return cmd
+}
+
+// statusCmd checks the stored login locally: no network call, so it never
+// costs an MFA code. The login counts as valid while the refresh token has
+// at least --min-remaining left, since commands renew the access token with
+// it on their own.
+func statusCmd() *cobra.Command {
+	var minRemaining time.Duration
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Check the stored login's expiry locally (no network call); exits 3 if expired",
+		Long: "Check the stored login's expiry from its tokens, without contacting Zelt.\n\n" +
+			"Exits 0 while the refresh token has at least --min-remaining left (commands\n" +
+			"renew the access token with it, no MFA needed), and 3 when there is no login\n" +
+			"or it has run out. Scripts can run it before `zeltapp auth login` to log in\n" +
+			"only when needed. Zelt can still revoke a login early (logout elsewhere, a\n" +
+			"password change); the first command to hit that clears the stored tokens, so\n" +
+			"the next status reports it expired.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateOutput(); err != nil {
+				return err
+			}
+			sess, err := defaultStore().LoadSession()
+			if err != nil {
+				if os.IsNotExist(err) {
+					return errNotLoggedIn
+				}
+				return err
+			}
+			return reportStatus(sess, time.Now(), minRemaining)
+		},
+	}
+	cmd.Flags().DurationVar(&minRemaining, "min-remaining", 10*time.Minute,
+		"treat the login as expired if the refresh token has less than this left")
+	return cmd
+}
+
+func reportStatus(sess *session, now time.Time, minRemaining time.Duration) error {
+	expiry := func(tok string) string {
+		if tok == "" {
+			return "-"
+		}
+		exp, err := tokenExpiry(tok)
+		if err != nil {
+			return "unknown"
+		}
+		return exp.Local().Format(time.RFC3339)
+	}
+	state := "valid"
+	var result error
+	switch {
+	case sess.Token == "" && sess.RefreshToken == "":
+		state, result = "logged out", errNotLoggedIn
+	case tokenExpired(sess.RefreshToken, now, minRemaining):
+		state, result = "expired", errLoginExpired
+	}
+	row := map[string]any{
+		"email":          sess.Email,
+		"state":          state,
+		"accessExpires":  expiry(sess.Token),
+		"refreshExpires": expiry(sess.RefreshToken),
+	}
+	if err := emit(&resourceView{
+		columns:     []string{"email", "state", "refreshExpires"},
+		wideColumns: []string{"accessExpires"},
+		rows:        []map[string]any{row},
+		raw:         row,
+		nameColumn:  "state",
+	}); err != nil {
+		return err
+	}
+	return result
 }
 
 func loginCmd() *cobra.Command {
@@ -100,7 +172,7 @@ func loginCmd() *cobra.Command {
 					// this out explicitly: on a Linux / headless box without a
 					// keychain backend, the user must consciously pass
 					// --remember=false rather than discover months later that
-					// auto-relogin never worked.
+					// their script's saved password was never stored.
 					return fmt.Errorf("could not save password to keychain: %w\n  pass --remember=false to log in without persisting", err)
 				}
 				fmt.Fprintln(stderr, "password saved to macOS Keychain (service=zeltapp-cli)")

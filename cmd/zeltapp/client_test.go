@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClient_DoHappyPath(t *testing.T) {
@@ -142,9 +143,61 @@ func TestClient_401TriggersRefreshThenRetry(t *testing.T) {
 	}
 }
 
-func TestClient_401AndRefreshFailsButPasswordSucceeds(t *testing.T) {
+// A rejected refresh must never fall back to a password login, even with a
+// stored password: that login emails an MFA code nobody is there to answer.
+func TestClient_401AndRefreshRejectedNeverLogsIn(t *testing.T) {
 	srv, st := newTestServer(t)
-	// First call to /apiv2/data: 401. After re-login: 200.
+	st.jsonRoute("GET", "/apiv2/data", 401, []byte(``))
+	st.jsonRoute("POST", "/apiv2/auth/refresh", 401, []byte(`{"error":"expired"}`))
+	loginCalls := 0
+	st.route("POST", "/apiv2/auth/login", func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		loginCalls++
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(fixtureLoginStep1)
+	})
+	c, store := newAuthedTestClient(t, srv)
+	store.SetPassword(fakeEmail, fakePassword)
+
+	err := c.do("GET", "/apiv2/data", nil, nil)
+	if !errors.Is(err, errLoginExpired) {
+		t.Fatalf("expected errLoginExpired, got %v", err)
+	}
+	if exitCodeFor(err) != 3 {
+		t.Errorf("expected exit code 3, got %d", exitCodeFor(err))
+	}
+	if loginCalls != 0 {
+		t.Errorf("password login attempted %d times; it emails an MFA code", loginCalls)
+	}
+	if store.session.Token != "" || store.session.RefreshToken != "" {
+		t.Error("rejected tokens should be cleared so `auth status` reports expired")
+	}
+	if store.session.Email != fakeEmail {
+		t.Error("email should survive clearing the tokens")
+	}
+}
+
+// An expired refresh token is known dead locally: no refresh request at all.
+func TestClient_401WithExpiredRefreshTokenSkipsRefresh(t *testing.T) {
+	srv, st := newTestServer(t)
+	st.jsonRoute("GET", "/apiv2/data", 401, []byte(``))
+	refreshCalls := 0
+	st.route("POST", "/apiv2/auth/refresh", func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		refreshCalls++
+		w.WriteHeader(401)
+	})
+	c, _ := newAuthedTestClient(t, srv)
+	c.session.RefreshToken = testJWT(time.Now().Add(-time.Hour))
+
+	if err := c.do("GET", "/apiv2/data", nil, nil); !errors.Is(err, errLoginExpired) {
+		t.Fatalf("expected errLoginExpired, got %v", err)
+	}
+	if refreshCalls != 0 {
+		t.Errorf("expected no refresh request, got %d", refreshCalls)
+	}
+}
+
+func TestClient_RefreshSendsBrowserHeaders(t *testing.T) {
+	srv, st := newTestServer(t)
 	dataCalls := 0
 	st.route("GET", "/apiv2/data", func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		dataCalls++
@@ -153,64 +206,44 @@ func TestClient_401AndRefreshFailsButPasswordSucceeds(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"ok":true}`))
+		w.Write([]byte(`{}`))
 	})
-	// refresh always fails
-	st.jsonRoute("POST", "/apiv2/auth/refresh", 401, []byte(`{"error":"expired"}`))
-	st.jsonRoute("POST", "/apiv2/auth/refresh-token", 404, []byte(``))
-	st.jsonRoute("POST", "/apiv2/auth/token/refresh", 404, []byte(``))
-	// login step1 / step2
-	loginCalls := 0
-	st.route("POST", "/apiv2/auth/login", func(w http.ResponseWriter, r *http.Request, body []byte) {
-		loginCalls++
-		w.Header().Set("Content-Type", "application/json")
-		if loginCalls == 1 {
-			w.Write(fixtureLoginStep1)
-			return
+	st.route("POST", "/apiv2/auth/refresh", func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if r.Header.Get("Origin") == "" || r.Header.Get("User-Agent") == "" {
+			t.Errorf("refresh missing Origin/User-Agent: %v", r.Header)
 		}
-		http.SetCookie(w, &http.Cookie{Name: "token", Value: "NEW_AFTER_REAUTH"})
-		w.Write(fixtureLoginStep2)
+		if ck, err := r.Cookie("refresh_token"); err != nil || ck.Value != fakeRefreshToken {
+			t.Errorf("refresh_token cookie not sent: %v", err)
+		}
+		http.SetCookie(w, &http.Cookie{Name: "token", Value: "NEW_ACCESS"})
+		http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: "NEW_REFRESH"})
+		w.WriteHeader(200)
 	})
-
 	c, store := newAuthedTestClient(t, srv)
-	store.SetPassword(fakeEmail, fakePassword)
 
-	// Inject a deterministic MFA prompter via direct method call ‒ but reauth uses
-	// the package-level promptMFA. We need a way to override. Use a hook.
-	prevPrompt := mfaPromptHook
-	mfaPromptHook = func(method string) (string, error) { return "123456", nil }
-	defer func() { mfaPromptHook = prevPrompt }()
-
-	var out map[string]any
-	if err := c.do("GET", "/apiv2/data", nil, &out); err != nil {
+	if err := c.do("GET", "/apiv2/data", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if dataCalls != 2 {
-		t.Errorf("expected /data to retry once after re-login, got %d calls", dataCalls)
-	}
-	if loginCalls != 2 {
-		t.Errorf("expected 2 login calls (step1+step2), got %d", loginCalls)
-	}
-	if c.session.Token != "NEW_AFTER_REAUTH" {
-		t.Errorf("expected new token after re-login, got %s", c.session.Token)
+	if store.session.Token != "NEW_ACCESS" || store.session.RefreshToken != "NEW_REFRESH" {
+		t.Errorf("rotated tokens not saved: %+v", store.session)
 	}
 }
 
-func TestClient_401WithoutPasswordReturnsUnauthorized(t *testing.T) {
-	srv, st := newTestServer(t)
-	st.jsonRoute("GET", "/apiv2/data", 401, []byte(``))
-	st.jsonRoute("POST", "/apiv2/auth/refresh", 401, []byte(``))
-	st.jsonRoute("POST", "/apiv2/auth/refresh-token", 404, []byte(``))
-	st.jsonRoute("POST", "/apiv2/auth/token/refresh", 404, []byte(``))
-	c, _ := newAuthedTestClient(t, srv)
-	// no stored password
-
-	err := c.do("GET", "/apiv2/data", nil, nil)
-	if err == nil {
-		t.Fatal("expected error")
+func TestRequireSession_FailsFastWhenBothTokensExpired(t *testing.T) {
+	c := &client{now: time.Now, session: &session{
+		Token:        testJWT(time.Now().Add(-time.Hour)),
+		RefreshToken: testJWT(time.Now().Add(-time.Minute)),
+	}}
+	if err := c.requireSession(); !errors.Is(err, errLoginExpired) {
+		t.Errorf("expected errLoginExpired, got %v", err)
 	}
-	if !errors.Is(err, errUnauthorized) {
-		t.Errorf("expected errUnauthorized, got %v", err)
+	c.session.RefreshToken = testJWT(time.Now().Add(time.Hour))
+	if err := c.requireSession(); err != nil {
+		t.Errorf("a live refresh token should pass, got %v", err)
+	}
+	c.session = &session{Email: fakeEmail}
+	if err := c.requireSession(); !errors.Is(err, errNotLoggedIn) {
+		t.Errorf("expected errNotLoggedIn, got %v", err)
 	}
 }
 
